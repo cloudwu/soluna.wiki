@@ -32,25 +32,46 @@ soluna 目前支持 Windows/macOS/Linux/Web ，可以使用 [luamake](https://gi
 
 ## 浏览器环境
 
-1. 使用 soluna (Windows/macOS/Linux) 进行游戏开发
-2. 将游戏源代码 (lua) 打包成 main.zip
-3. 创建 index.html, 引用 soluna.js, soluna.wasm 和 main.zip 部署
-4. 补充一个细节: soluna wasm 使用了 shared buffer array(pthread) 因此要求部署页面启用跨源隔离(COOP & COEP), 具体可见 https://emscripten.org/docs/porting/pthreads.html#pthreads-support.
- 简单起见, 你也可以像 deepfuture 的 gh pages 那样引用一个 service worker 自动拦截请求: https://github.com/cloudwu/deepfuture/blob/d89b8577e4dae8fc75fefd4a118de45aa304e762/.github/assets/index.html#L252
+`soluna.js` 是一个 ES module，默认导出 `createApp` 工厂函数；页面侧需要用 `import` 或动态 `import()` 加载它，再显式传入 `canvas`、`arguments`、`preRun` 和 `locateFile` 等参数。
 
-index.html 可以自由编写, 由开发人员自行决定。一般来说需要做的工作有: 1. 定义 Module; 2. 引用 soluna.js
+一个典型流程如下：
 
-以下是一个最简单的 demo :
+1. 使用 soluna (Windows/macOS/Linux) 进行游戏开发。
+2. 将游戏源码 (lua) 打包成 `main.zip`。
+3. 在仓库根目录构建 wasm runtime：
+   * `luamake -compiler emcc`
+4. 部署页面时，需要提供 `soluna.js`、`soluna.wasm`、`main.zip`。
+5. soluna wasm 使用了 pthread，因此页面必须启用跨源隔离（COOP/COEP）。具体要求可见 https://emscripten.org/docs/porting/pthreads.html#pthreads-support 。如果静态托管平台不方便直接配置响应头，也可以像示例站点一样使用 `coi-serviceworker.min.js` 来补上隔离环境。
 
-(在这个例子中, 我们将游戏源码和字体资源分装成两个 zipfile, 这样的好处是, 字体一般不需要更新, 而游戏源码可能会发生变更。可以有效的利用浏览器/cdn 缓存资源。最终他们会合并成一个 fs)
+## 示例站点的构建方式
 
-(更多的关于 Module 的说明请参考: https://emscripten.org/docs/api_reference/module.html)
+示例站点源码位于 `website/` 目录，职责分为两部分：
+
+1. `luamake` 负责构建 wasm runtime，本体产物位于 `bin/emcc/<mode>/`，包括 `soluna.js`、`soluna.wasm`，以及可选的 `soluna.wasm.map`。
+2. `website/scripts/prepare-runtime.mjs` 在 Astro 构建前把这些运行时文件复制到 `website/public/runtime/`，同时打包 `asset/` 生成 `asset.zip`。
+3. GitHub Pages workflow 会先执行 `.github/actions/soluna`，再把这些路径通过环境变量传给 Astro build，最后部署 `website/dist/`。
+
+如果你只是想运行站点，最直接的入口是：
+
+```bash
+luamake -compiler emcc
+cd website
+pnpm install
+pnpm run dev
+```
+
+更多细节可以参考仓库里的 `website/README.zh-CN.md`。
+
+## 最小部署示例
+
+下面是一个最小示例。它会以 ES module 的方式加载 `soluna.js`，再把 `main.zip` 写入 memfs 后启动 soluna。
+
 ```html
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Soluna Web (Lua test)</title>
+  <title>Soluna Game</title>
   <style>
     body { margin: 0; background: #000; }
     canvas { display: block; width: 100vw; height: 100vh; }
@@ -59,71 +80,74 @@ index.html 可以自由编写, 由开发人员自行决定。一般来说需要�
 <body>
   <canvas id="canvas" oncontextmenu="event.preventDefault()"></canvas>
 
-  <script>
-  var Module = {
-    arguments: ["zipfile=/data/main.zip:/data/font.zip"], // 传递给 soluan 的参数, 告知游戏代码位于 /data/ 下, 多个 zip 最终会被合并成一个 zip
-    canvas: document.getElementById('canvas'),
-    preRun: [function () { // 前置钩子, 确保资源下载完成了再开始运行 soluna
-      const runDependency = 'load-main-zip'; // 添加前置依赖
-      const fontDependency = 'load-font';
+  <script type="module">
+    import createApp from './soluna.js';
 
-      Module.FS_createPath('/', 'data', true, true); // 在 memfs 中创建 /data 目录
+    async function fetchBytes(url) {
+      const response = await fetch(url);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} while fetching ${url}`);
+      }
+      return new Uint8Array(await response.arrayBuffer());
+    }
 
-      Module.addRunDependency(runDependency);
-      fetch('/main.zip') // 从后端下载 main.zip
-        .then(function (response) {
-          if (!response.ok) {
-            throw new Error('HTTP ' + response.status + ' while fetching main.zip');
-          }
-          return response.arrayBuffer();
-        })
-        .then(function (buffer) { // 将下载的资源载入 memfs
-          const data = new Uint8Array(buffer);
-          Module.FS.writeFile('/data/main.zip', data, { canOwn: true });
-          console.log('main.zip loaded:', Module.FS.readdir('/data'));
-        })
-        .catch(function (err) {
-          console.error('Failed to load main.zip', err);
-          throw err;
-        })
-        .finally(function () {
-          Module.removeRunDependency(runDependency); // 资源下载完成, 解决前置依赖
-        });
-      Module.addRunDependency(fontDependency);
-      fetch('/font.zip')
-        .then(function (response) {
-          if (!response.ok) {
-            throw new Error('HTTP ' + response.status + ' while fetching font.zip');
-          }
-          return response.arrayBuffer();
-        })
-        .then(function (buffer) {
-          const data = new Uint8Array(buffer);
-          Module.FS.writeFile('/data/font.zip', data, { canOwn: true });
-          console.log('font.zip loaded:', Module.FS.readdir('/data'));
-        })
-        .catch(function (err) {
-          console.error('Failed to load font.zip', err);
-          throw err;
-        })
-        .finally(function () {
-          Module.removeRunDependency(fontDependency);
-        });
-    }],
-    onRuntimeInitialized: function () {
-      console.log('Soluna runtime ready');
-    },
-    onExit: function (status) {
-      console.log('Program exited with status', status);
-    },
-    onAbort: function (what) {
-      console.error('Program aborted:', what);
-    },
-    print: console.log,
-    printErr: console.error
-  };
+    async function main() {
+      if (!window.crossOriginIsolated) {
+        throw new Error('Cross-origin isolation is required for pthread-enabled Soluna wasm.');
+      }
+
+      const canvas = document.getElementById('canvas');
+      const mainZip = await fetchBytes('./main.zip');
+
+      await createApp({
+        canvas,
+        arguments: ['zipfile=/data/main.zip'],
+        locateFile(path) {
+          return new URL(path, import.meta.url).toString();
+        },
+        preRun: [
+          function (module) {
+            module.FS_createPath('/', 'data', true, true);
+            module.FS.writeFile('/data/main.zip', mainZip, { canOwn: true });
+          },
+        ],
+        print(text) {
+          console.log(text);
+        },
+        printErr(text) {
+          console.error(text);
+        },
+        onAbort(reason) {
+          console.error('Program aborted:', reason);
+        },
+      });
+    }
+
+    main().catch((error) => {
+      console.error(error);
+    });
   </script>
-  <script src="soluna.js"></script> <!-- 引用 soluna.js 它会自动加载 soluna.wasm -->
 </body>
 </html>
 ```
+
+## extlua（外部 C 模块）
+
+`extlua` 是 soluna 用来加载外部 C 模块的一套机制。
+
+典型配置如下：
+
+```text
+extlua_entry : extlua_init
+extlua_preload : sample
+```
+
+这表示启动时会按 `package.cpath` 查找名为 `sample` 的外部模块，并以 `extlua_init` 作为入口函数加载它。
+
+在非浏览器环境下，这个模块通常是一个动态库。
+
+在 wasm 环境下，它通常编译为一个额外的 side module，因此部署时需要：
+
+1. 额外构建对应的 side module，例如 `sample.wasm`。
+2. 把它写入虚拟文件系统，比如 `/data/sample.wasm`。
+3. 在启动参数中追加 `cpath=/data/?.wasm`，这样 `require "ext.foobar"` 才能找到该模块。
