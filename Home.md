@@ -247,7 +247,7 @@ extlua_init(lua_State *L) {
       solunaapi_init(L);
 
       luaL_Reg libs[] = {
-              { "ext.material.perspective_quad", luaopen_ext_material_perspective_quad },
+              { "ext.material.perspective_quad", luaopen_ext_material_xx },
               { NULL, NULL },
       };
       luaL_newlib(L, libs);
