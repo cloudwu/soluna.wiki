@@ -131,23 +131,184 @@ pnpm run dev
 </html>
 ```
 
-## extlua（外部 C 模块）
+## extlua
 
-`extlua` 是 soluna 用来加载外部 C 模块的一套机制。
+`extlua` 是 soluna 用来加载外部 C 模块的一套机制。通过此机制，可以为 soluna 扩展常规的 Lua C 模块，也可以进一步扩展渲染材质。
 
 典型配置如下：
 
-```text
+```
 extlua_entry : extlua_init
 extlua_preload : sample
 ```
 
-这表示启动时会按 `package.cpath` 查找名为 `sample` 的外部模块，并以 `extlua_init` 作为入口函数加载它。
+这表示启动时会按 package.cpath 查找名为 sample 的外部模块，并以 extlua_init 作为入口函数加载它。extlua_preload 可以是单个模块名，也可以是模块名列表。
 
-在非浏览器环境下，这个模块通常是一个动态库。
+### init API
 
-在 wasm 环境下，它通常编译为一个额外的 side module，因此部署时需要：
+外部模块不应该直接链接 Lua 和 sokol 的源码，而要通过一组 API 由 soluna 注入实现：
 
-1. 额外构建对应的 side module，例如 `sample.wasm`。
-2. 把它写入虚拟文件系统，比如 `/data/sample.wasm`。
-3. 在启动参数中追加 `cpath=/data/?.wasm`，这样 `require "ext.foobar"` 才能找到该模块。
+- luaapi_init(L)：注入 soluna 使用的 Lua API 实现；
+- sokolapi_init(L)：注入 soluna 使用的 sokol API 实现；
+- solunaapi_init(L)：注入 soluna 扩展 API 实现。
+
+这样做的目的，是避免外部模块和宿主之间出现版本错配。例如外部模块自己链接了一份不同版本的 Lua，或使用了和 soluna 版本不一致的 sokol/soluna ABI，
+都会出现问题。通过宿主注入 API 表，外部模块实际调用的是当前 soluna runtime 提供的实现。
+
+常规 C 模块通常只需要 Lua API，因此只需要：
+
+```
+luaapi_init(L);
+```
+
+只有在编写外部材质、需要访问 sokol 或 soluna 渲染相关 API 时，才需要额外调用：
+
+```
+sokolapi_init(L);
+solunaapi_init(L);
+```
+
+### 扩展 C 模块
+
+外部模块的入口函数需要返回一个 Lua C 模块注册表。表的 key 是之后可用于 require 的 Lua 模块名，value 是对应的 luaopen_* 函数。
+
+常规 C 模块的入口通常类似这样：
+
+```c
+#include <lua.h>
+#include <lauxlib.h>
+
+LUA_API void luaapi_init(lua_State *L);
+
+#if defined(_WIN32)
+#define EXTLUA_EXPORT __declspec(dllexport)
+#else
+#define EXTLUA_EXPORT __attribute__((visibility("default")))
+#endif
+
+static int
+lhello(lua_State *L) {
+      lua_pushstring(L, "Hello World From Sample");
+      return 1;
+}
+
+static int
+luaopen_foobar(lua_State *L) {
+      luaL_Reg libs[] = {
+              { "hello", lhello },
+              { NULL, NULL },
+      };
+      luaL_newlib(L, libs);
+      return 1;
+}
+
+EXTLUA_EXPORT int
+extlua_init(lua_State *L) {
+      luaapi_init(L);
+
+      luaL_Reg libs[] = {
+              { "ext.foobar", luaopen_foobar },
+              { NULL, NULL },
+      };
+      luaL_newlib(L, libs);
+      return 1;
+}
+```
+
+业务代码中即可这样使用：
+
+```lua
+local foobar = require "ext.foobar"
+
+print(foobar.hello())
+```
+
+编译该模块时，需要把 `extlua/extlua.c` 一起编译进去。
+
+### 扩展外部材质
+
+外部材质除了普通 Lua C 模块能力外，还需要访问 sokol 和 soluna 的渲染扩展 API，因此入口函数通常需要初始化三组 API：
+
+```c
+#include <lua.h>
+#include <lauxlib.h>
+
+#include "sokol/sokol_gfx.h"
+#include "solunaapi.h"
+
+LUA_API void luaapi_init(lua_State *L);
+void sokolapi_init(lua_State *L);
+void solunaapi_init(lua_State *L);
+
+EXTLUA_EXPORT int
+extlua_init(lua_State *L) {
+      luaapi_init(L);
+      sokolapi_init(L);
+      solunaapi_init(L);
+
+      luaL_Reg libs[] = {
+              { "ext.material.perspective_quad", luaopen_ext_material_perspective_quad },
+              { NULL, NULL },
+      };
+      luaL_newlib(L, libs);
+      return 1;
+}
+```
+
+编译外部材质模块时，需要把以下文件编译进去：
+
+```
+extlua/extlua.c
+extlua/sokolapi.c
+extlua/solunaapi.c
+```
+
+其中：
+
+- extlua/extlua.c 提供 Lua API 桥接；
+- extlua/sokolapi.c 提供 sokol API 桥接；
+- extlua/solunaapi.c 提供 soluna 扩展 API 桥接；
+- extlua/solunaapi.h 是外部材质使用 soluna 渲染扩展 API 时需要包含的头文件。
+
+外部材质还需要在游戏配置中声明使用的外部材质和注册逻辑：
+
+```
+extlua_entry : extlua_init
+extlua_preload : sample
+extlua_material : matxx
+extlua_material_path : extlua/material/?.lua
+```
+
+其中：
+
+- extlua_preload 负责加载包含材质 C 接口的外部模块；
+- extlua_material 指定要加载的外部材质名；
+- extlua_material_path 指定包含外部材质注册逻辑的脚本路径。
+
+注册逻辑将会在 soluna 启动时由 render service 加载和执行。编写注册脚本通常需要 require 对应的外部材质，创建 pipeline、buffer、binding 等渲染资源，并返回一个材质表和提供以下方法：
+
+```lua
+local render = require "soluna.render"
+local mat = require "ext.material.matxx"
+local ctx = ...
+
+function material.submit(ptr, n)
+end
+
+function material.draw(ptr, n, tex)
+end
+
+function material.reset()
+end
+
+return material
+```
+
+完整示例可以参考：
+
+- test/extlua.game
+- test/extlua.lua
+- test/extlua/material/perspective_quad.lua
+- extlua/extlua_sample.c
+- clibs/sample/make.lua
+
