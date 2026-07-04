@@ -144,41 +144,37 @@ extlua_preload : sample
 
 这表示启动时会按 package.cpath 查找名为 sample 的外部模块，并以 extlua_init 作为入口函数加载它。extlua_preload 可以是单个模块名，也可以是模块名列表。
 
-### init API
+## init API
 
-外部模块不应该直接链接 Lua 和 sokol 的源码，而要通过一组 API 由 soluna 注入实现：
-
-- luaapi_init(L)：注入 soluna 使用的 Lua API 实现；
-- sokolapi_init(L)：注入 soluna 使用的 sokol API 实现；
-- solunaapi_init(L)：注入 soluna 扩展 API 实现。
-
-这样做的目的，是避免外部模块和宿主之间出现版本错配。例如外部模块自己链接了一份不同版本的 Lua，或使用了和 soluna 版本不一致的 sokol/soluna ABI，
-都会出现问题。通过宿主注入 API 表，外部模块实际调用的是当前 soluna runtime 提供的实现。
+外部模块不应该直接链接 Lua 和 soluna 的源码，而要通过宿主注入的 API 表访问运行时提供的实现。这样可以避免外部模块和宿主之间出现版本错配，例如外部模块自己链接了另一份 Lua，或使用了和当前 soluna runtime 不一致的 ABI。
 
 常规 C 模块通常只需要 Lua API，因此只需要：
 
-```
+```c
 luaapi_init(L);
 ```
 
-只有在编写外部材质、需要访问 sokol 或 soluna 渲染相关 API 时，才需要额外调用：
+如果外部模块还要扩展渲染材质，则需要额外初始化 material API：
 
+```c
+luaapi_init(L);
+materialapi_init(L);
 ```
-sokolapi_init(L);
-solunaapi_init(L);
-```
 
-### 扩展 C 模块
+外部材质 C 代码通过 `extlua/materialapi.h` 获取材质扩展接口；sokol 相关资源的创建、pipeline 初始化和 draw 调用由宿主侧 `soluna.material.ext` 完成。
 
-外部模块的入口函数需要返回一个 Lua C 模块注册表。表的 key 是之后可用于 require 的 Lua 模块名，value 是对应的 luaopen_* 函数。
+## 扩展外部材质
 
-常规 C 模块的入口通常类似这样：
+外部材质除了普通 Lua C 模块能力外，还需要访问 soluna 的材质扩展 API。因此 C 模块需要包含 `materialapi.h`，并在入口函数中初始化 `materialapi_init`：
 
 ```c
 #include <lua.h>
 #include <lauxlib.h>
 
+#include "materialapi.h"
+
 LUA_API void luaapi_init(lua_State *L);
+void materialapi_init(lua_State *L);
 
 #if defined(_WIN32)
 #define EXTLUA_EXPORT __declspec(dllexport)
@@ -186,129 +182,182 @@ LUA_API void luaapi_init(lua_State *L);
 #define EXTLUA_EXPORT __attribute__((visibility("default")))
 #endif
 
-static int
-lhello(lua_State *L) {
-      lua_pushstring(L, "Hello World From Sample");
-      return 1;
-}
-
-static int
-luaopen_foobar(lua_State *L) {
-      luaL_Reg libs[] = {
-              { "hello", lhello },
-              { NULL, NULL },
-      };
-      luaL_newlib(L, libs);
-      return 1;
-}
-
 EXTLUA_EXPORT int
 extlua_init(lua_State *L) {
-      luaapi_init(L);
+    luaapi_init(L);
+    materialapi_init(L);
 
-      luaL_Reg libs[] = {
-              { "ext.foobar", luaopen_foobar },
-              { NULL, NULL },
-      };
-      luaL_newlib(L, libs);
-      return 1;
-}
-```
-
-业务代码中即可这样使用：
-
-```lua
-local foobar = require "ext.foobar"
-
-print(foobar.hello())
-```
-
-编译该模块时，需要把 `extlua/extlua.c` 一起编译进去。
-
-### 扩展外部材质
-
-外部材质除了普通 Lua C 模块能力外，还需要访问 sokol 和 soluna 的渲染扩展 API，因此入口函数通常需要初始化三组 API：
-
-```c
-#include <lua.h>
-#include <lauxlib.h>
-
-#include "sokol/sokol_gfx.h"
-#include "solunaapi.h"
-
-LUA_API void luaapi_init(lua_State *L);
-void sokolapi_init(lua_State *L);
-void solunaapi_init(lua_State *L);
-
-EXTLUA_EXPORT int
-extlua_init(lua_State *L) {
-      luaapi_init(L);
-      sokolapi_init(L);
-      solunaapi_init(L);
-
-      luaL_Reg libs[] = {
-              { "ext.material.matxx", luaopen_ext_material_xx },
-              { NULL, NULL },
-      };
-      luaL_newlib(L, libs);
-      return 1;
+    luaL_Reg libs[] = {
+        { "ext.material.my_material", luaopen_ext_material_my_material },
+        { NULL, NULL },
+    };
+    luaL_newlib(L, libs);
+    return 1;
 }
 ```
 
 编译外部材质模块时，需要把以下文件编译进去：
 
-```
+```text
 extlua/extlua.c
-extlua/sokolapi.c
-extlua/solunaapi.c
+extlua/materialapi.c
 ```
 
 其中：
 
-- extlua/extlua.c 提供 Lua API 桥接；
-- extlua/sokolapi.c 提供 sokol API 桥接；
-- extlua/solunaapi.c 提供 soluna 扩展 API 桥接；
-- extlua/solunaapi.h 是外部材质使用 soluna 渲染扩展 API 时需要包含的头文件。
+- `extlua/extlua.c` 提供 Lua API 桥接；
+- `extlua/materialapi.c` 提供材质扩展 API 桥接；
+- `extlua/materialapi.h` 是外部材质使用材质扩展 API 时需要包含的头文件。
 
-外部材质还需要在游戏配置中声明使用的外部材质和注册逻辑：
+外部材质 C 模块通常会导出一个 Lua 模块，例如 `ext.material.my_material`。这个模块一般包含：
 
+- `set_material_id(id)`：保存 render service 分配给该材质的 id；
+- `sprite(...)` 或类似函数：调用 `material_push` 生成可加入 batch 的绘制数据；
+- `instance_size`：单个 instance 的字节大小；
+- `hooks`：通过 `material_push_hooks` 暴露给 Lua 的 hook 表。
+
+`hooks` 中支持以下字段：
+
+- `shader`：必需，返回 `sg_shader_desc`；
+- `submit`：必需，把 `material_item` 转换成 instance 数据；
+- `pipeline`：可选，补充 `sg_pipeline_desc`，例如 vertex layout；
+- `uniform`：可选，为每个 item 填充 per-item uniform；使用它时 Lua 侧必须提供 `item_uniform`。
+
+`materialapi.h` 中和外部材质最相关的接口包括：
+
+```c
+#define MATERIAL_DATA_SIZE 12
+
+typedef const char *material_error;
+
+struct material_item {
+    float x;
+    float y;
+    int transform_index;
+    int sprite;
+    int texture;
+    struct material_sprite_rect rect;
+    unsigned char data[MATERIAL_DATA_SIZE];
+};
+
+struct material_push_item {
+    float x;
+    float y;
+    float scale;
+    float rotation;
+    int sprite;
+    const void *data;
+};
+
+typedef const sg_shader_desc *(*material_shader_desc_func)(sg_backend backend);
+typedef void (*material_pipeline_desc_func)(sg_pipeline_desc *desc);
+typedef material_error (*material_submit_one_func)(const struct material_item *item, void *instance);
+typedef material_error (*material_uniform_one_func)(const struct material_item *item, void *uniform);
+
+void material_push_hooks(lua_State *L, const struct material_hook *hooks);
+int material_push(lua_State *L, int material_id, const struct material_push_item *item);
 ```
+
+业务 Lua 代码通常不直接构造 draw primitive，而是调用外部材质 C 模块提供的函数。这个函数内部调用 `material_push`，返回可加入 batch 的二进制绘制数据。例如：
+
+```lua
+local mat = require "ext.material.my_material"
+
+batch:add(mat.sprite(sprite_id, {
+    color = 0xffffffff,
+}), x, y)
+```
+
+外部材质还需要在游戏配置中声明动态库和材质注册脚本：
+
+```text
 extlua_entry : extlua_init
 extlua_preload : sample
-extlua_material : matxx
+extlua_material : my_material
 extlua_material_path : extlua/material/?.lua
 ```
 
 其中：
 
-- extlua_preload 负责加载包含材质 C 接口的外部模块；
-- extlua_material 指定要加载的外部材质名；
-- extlua_material_path 指定包含外部材质注册逻辑的脚本路径。
+- `extlua_preload` 负责预加载包含材质 C 接口的外部模块；
+- `extlua_material` 指定 render service 要加载的外部材质名；
+- `extlua_material_path` 指定外部材质注册脚本的查找路径。
 
-注册逻辑将会在 soluna 启动时由 render service 加载和执行。编写注册脚本通常需要 require 对应的外部材质，创建 pipeline、buffer、binding 等渲染资源，并返回一个材质表和提供以下方法：
+`extlua_material` 可以是单个材质名，也可以是材质名列表。内置材质 id 从 0 开始分配；外部材质 id 从 256 开始分配，并通过注册脚本里的 `ctx.id` 传入。
+
+注册脚本会在 render service 中加载和执行。脚本会收到一个 `ctx` 参数，常用字段包括：
+
+- `ctx.id`：外部材质 id；
+- `ctx.state`：render service 的共享渲染状态；
+- `ctx.arg`：render 初始化参数，其中 `ctx.arg.bank_ptr` 是 sprite bank 指针；
+- `ctx.settings`：游戏配置；
+- `ctx.render`：`soluna.render` 模块；
+- `ctx.tmp_buffer`：render 临时 buffer。
+
+注册脚本负责创建 buffer、bindings 等渲染资源，然后返回 `soluna.material.ext.new(...)` 创建出的材质对象。这个对象提供 render service 需要的 `reset`、`submit`、`draw` 方法。
+
+一个最小注册脚本通常类似这样：
 
 ```lua
 local render = require "soluna.render"
-local mat = require "ext.material.matxx"
+local matext = require "soluna.material.ext"
+local mat = require "ext.material.my_material"
+
 local ctx = ...
+local state = ctx.state
 
-function material.submit(ptr, n)
-end
+mat.set_material_id(ctx.id)
 
-function material.draw(ptr, n, tex)
-end
+local inst_buffer = render.buffer {
+    type = "vertex",
+    usage = "stream",
+    label = "extlua-my-material-instance",
+    size = mat.instance_size * ctx.settings.draw_instance,
+}
 
-function material.reset()
-end
+local bindings = render.bindings()
+bindings:vbuffer(0, inst_buffer)
+bindings:view(0, state.views.storage)
+bindings:sampler(0, state.default_sampler)
 
-return material
+return matext.new {
+    id = ctx.id,
+    instance_size = mat.instance_size,
+    inst_buffer = inst_buffer,
+    bindings = bindings,
+    uniform = state.uniform,
+    sr_buffer = state.srbuffer_mem,
+    sprite_bank = ctx.arg.bank_ptr,
+    texture_views = state.views,
+    texture_view_slot = 1,
+    hooks = mat.hooks,
+    label = "extlua-my-material-pipeline",
+}
 ```
+
+`matext.new` 的常用参数如下：
+
+- `id`：材质 id，通常传 `ctx.id`；
+- `instance_size`：单个 instance 的大小；
+- `inst_buffer`：用于提交 instance 数据的 vertex buffer；
+- `bindings`：绘制时使用的 bindings；
+- `hooks`：C 模块暴露的 hook 表；
+- `sr_buffer`：scale/rotation buffer；
+- `uniform`：整批绘制共享的 uniform；
+- `sprite_bank`：如果材质使用 sprite，则需要传入；
+- `texture_views` 和 `texture_view_slot`：如果材质按 sprite 所在 texture 切换 texture view，则需要传入；
+- `item_uniform`：如果 hooks 中提供了 `uniform`，则必须传入；
+- `vertex_count`：可选，默认 4；
+- `base_element`：可选，默认 0；
+- `uniform_slot`：可选，默认 0；
+- `item_uniform_slot`：可选，默认 1；
+- `blend`：可选，默认开启 alpha blend；
+- `label`：可选，用于 pipeline label。
 
 完整示例可以参考：
 
-- test/extlua.game
-- test/extlua.lua
-- test/extlua/material/perspective_quad.lua
-- extlua/extlua_sample.c
-- clibs/sample/make.lua
-
+- `test/extlua.game`
+- `test/extlua.lua`
+- `test/extlua/material/perspective_quad.lua`
+- `extlua/extlua_sample.c`
+- `clibs/sample/make.lua`
