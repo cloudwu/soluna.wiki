@@ -144,6 +144,8 @@ extlua_preload : sample
 
 这表示启动时会按 package.cpath 查找名为 sample 的外部模块，并以 extlua_init 作为入口函数加载它。extlua_preload 可以是单个模块名，也可以是模块名列表。
 
+社区维护的扩展库和外部材质示例见[扩展库与材质](https://github.com/cloudwu/soluna/wiki/扩展库与材质)。
+
 ## init API
 
 外部模块不应该直接链接 Lua 和 soluna 的源码，而要通过宿主注入的 API 表访问运行时提供的实现。这样可以避免外部模块和宿主之间出现版本错配，例如外部模块自己链接了另一份 Lua，或使用了和当前 soluna runtime 不一致的 ABI。
